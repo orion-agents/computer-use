@@ -3,9 +3,12 @@
 .env.*
 !.env.example
 .venv/
+.local/
+node_modules/
 __pycache__/
 .pytest_cache/
 .coverage
 build/
 dist/
 *.egg-info/
+.workbuddy/
