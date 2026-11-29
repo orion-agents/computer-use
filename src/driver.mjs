@@ -95,7 +95,7 @@ export class AgentDesktop {
         if (context.signal.aborted) reject(context.signal.reason);
         else if (oversized) resolve(false);
         else if (code !== 0) reject(new TaskError('CLIPBOARD_READ_FAILED'));
-        else resolve(content === 'Computer Use MVP' || content === 'Computer Use MVP\n');
+        else resolve(content === context.expected || content === `${context.expected}\n`);
       });
     });
   }
@@ -127,6 +127,15 @@ export class AgentDesktop {
       }
     };
     const press = (window, key) => this.call(['press', key, '--app', app, '--window-id', window.id], context);
+    const findField = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.role === 'textfield' && node.ref_id) return node;
+      for (const child of node.children ?? []) {
+        const found = findField(child);
+        if (found) return found;
+      }
+      return null;
+    };
     if (name === 'open_fixture') {
       // Do not send shortcuts to a previously running user instance.
       const data = await this.call(['list-apps', '--app', 'TextEdit'], context);
@@ -140,7 +149,7 @@ export class AgentDesktop {
         throw new TaskError('UNEXPECTED_TEXTEDIT_WINDOWS');
       }
       const snap = await this.call(['snapshot', '--app', app, '--window-id', context.sourceWindow.id], context);
-      if (!JSON.stringify(snap).includes('Computer Use MVP')) throw new TaskError('FIXTURE_NOT_VISIBLE');
+      if (!JSON.stringify(snap).includes(context.expected)) throw new TaskError('FIXTURE_NOT_VISIBLE');
       return;
     }
     if (name === 'copy_to_new_document') {
@@ -196,11 +205,74 @@ end run`;
       let visible = false;
       while (Date.now() < pasteDeadline) {
         const snap = await this.call(['snapshot', '--app', app, '--window-id', context.newWindow.id], context);
-        if (JSON.stringify(snap).includes('Computer Use MVP')) { visible = true; break; }
+        if (JSON.stringify(snap).includes(context.expected)) { visible = true; break; }
         try { await sleep(150, undefined, { signal: context.signal }); }
         catch { throw context.signal.reason; }
       }
       if (!visible) throw new TaskError('COPY_NOT_VISIBLE');
+      return;
+    }
+    if (name === 'open_target') {
+      // Do not send text into a previously running user instance.
+      const data = await this.call(['list-apps', '--app', 'TextEdit'], context);
+      if (!Array.isArray(data?.apps) || data.complete === false) throw new TaskError('APP_INVENTORY_INVALID');
+      if (data.apps.length) throw new TaskError('TEXTEDIT_ALREADY_RUNNING');
+      await this.system('/usr/bin/open', ['-n', '-a', 'TextEdit', '--args', '-ApplePersistenceIgnoreState', 'YES'], context);
+      // Reserve the empty output file exclusively before opening it in the
+      // app; untitled documents can auto-save to iCloud immediately.
+      const reserved = await open(context.result, 'wx', 0o600);
+      await reserved.close();
+      context.boundResult = true;
+      await this.system('/usr/bin/open', ['-a', 'TextEdit', context.result], context);
+      context.targetWindow = await waitWindow(w => w.accessible && w.title === path.basename(context.result));
+      const current = (await windows()).filter(w => w.accessible);
+      if (current.length !== 1 || current[0].id !== context.targetWindow.id) {
+        throw new TaskError('UNEXPECTED_TEXTEDIT_WINDOWS');
+      }
+      const snap = await this.call(['snapshot', '--app', app, '--window-id', context.targetWindow.id], context);
+      if (!snap?.tree || snap.complete === false) throw new TaskError('INCOMPLETE_SNAPSHOT');
+      const field = findField(snap.tree);
+      if (!field) throw new TaskError('TEXT_FIELD_NOT_FOUND');
+      context.targetField = field.ref_id;
+      return;
+    }
+    if (name === 'type_content') {
+      if (!context.boundResult || !context.targetField) throw new TaskError('RESULT_NOT_BOUND');
+      const current = (await windows()).filter(w => w.accessible);
+      if (current.length !== 1 || current[0].id !== context.targetWindow.id) {
+        throw new TaskError('UNEXPECTED_TEXTEDIT_WINDOWS');
+      }
+      await this.call(['focus-window', '--app', app, '--window-id', context.targetWindow.id], context);
+      await this.call(['type', context.targetField, context.expected], context);
+      const snap = await this.call(['snapshot', '--app', app, '--window-id', context.targetWindow.id], context);
+      if (!JSON.stringify(snap).includes(context.expected)) throw new TaskError('TYPED_CONTENT_NOT_VISIBLE');
+      return;
+    }
+    if (name === 'save_typed_result') {
+      const current = (await windows()).filter(w => w.accessible);
+      if (current.length !== 1 || current[0].id !== context.targetWindow.id) {
+        throw new TaskError('UNEXPECTED_TEXTEDIT_WINDOWS');
+      }
+      if (!context.boundResult) throw new TaskError('RESULT_NOT_BOUND');
+      const info = await lstat(context.result);
+      if (!info.isFile() || info.isSymbolicLink()) throw new TaskError('INVALID_RESULT');
+      await this.call(['focus-window', '--app', app, '--window-id', context.targetWindow.id], context);
+      // The expected content is a fixed ASCII line from our own task
+      // definitions, not user input, so embedding it in the script is safe.
+      const expected = context.expected;
+      const script = `on run argv
+set resultPath to item 1 of argv
+tell application id "com.apple.TextEdit"
+  if (count of documents) is not 1 then error "unexpected document count"
+  set targetDoc to front document
+  if path of targetDoc is not resultPath then error "unexpected target document"
+  set currentText to text of targetDoc as text
+  if currentText is not "${expected}" and currentText is not "${expected}" & linefeed then error "unexpected content"
+  save targetDoc
+  if path of targetDoc is not resultPath then error "unexpected saved path"
+end tell
+end run`;
+      await this.system('/usr/bin/osascript', ['-', context.result], context, script);
       return;
     }
     if (name === 'save_result') {
@@ -222,7 +294,7 @@ tell application id "com.apple.TextEdit"
   if path of targetDoc is not resultPath then error "unexpected target document"
   if path of document 2 is not sourcePath then error "unexpected source document"
   set currentText to text of targetDoc as text
-  if currentText is not "Computer Use MVP" and currentText is not "Computer Use MVP" & linefeed then error "unexpected content"
+  if currentText is not "${context.expected}" and currentText is not "${context.expected}" & linefeed then error "unexpected content"
   save targetDoc
   if path of targetDoc is not resultPath then error "unexpected saved path"
 end tell

@@ -4,8 +4,7 @@ import { lstat, open, readdir, realpath, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireDesktopLock } from './desktop-lock.mjs';
-
-export const EXPECTED = 'Computer Use MVP';
+import { defaultTask, getTask } from './tasks/index.mjs';
 
 export class TaskError extends Error {
   constructor(code, message = code) {
@@ -15,25 +14,34 @@ export class TaskError extends Error {
   }
 }
 
-export async function verifyResult(file) {
-  let handle;
-  try {
-    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > 1024) return { ok: false, code: 'INVALID_RESULT' };
-    const content = await handle.readFile('utf8');
-    return content === EXPECTED || content === `${EXPECTED}\n`
-      ? { ok: true, code: 'MATCH' }
-      : { ok: false, code: 'CONTENT_MISMATCH' };
-  } catch (error) {
-    return { ok: false, code: error.code === 'ENOENT' ? 'RESULT_MISSING' : 'RESULT_UNREADABLE' };
-  } finally {
-    await handle?.close();
+// Compatibility helper bound to the default task's artifact rule. The engine
+// and verifyRun take a task definition and call its checkFixture/verifyArtifact
+// instead; tests and external callers may keep using this single-argument form.
+export const verifyResult = (file) => defaultTask.verifyArtifact(file);
+
+// Coarse failure taxonomy for cross-task comparison. Codes are mapped once,
+// by exact match for engine-level codes and by prefix for driver-side codes.
+const ERROR_CATEGORIES = [
+  ['interruption', ['TIMEOUT', 'CANCELLED']],
+  ['environment', ['PERMISSION_DENIED', 'UNSUPPORTED_PLATFORM', 'UNSUPPORTED_DRIVER_VERSION']],
+  ['invocation', ['INVALID_WORKSPACE', 'WORKSPACE_NOT_EMPTY', 'INVALID_FIXTURE', 'INVALID_REPORT', 'REPORT_MISSING', 'REPORT_UNREADABLE', 'PREVIOUS_RUN_FAILED', 'DESKTOP_LOCK_HELD', 'DESKTOP_LOCK_RELEASE_FAILED', 'REPORT_WRITE_FAILED']],
+  ['verification', ['CONTENT_MISMATCH', 'RESULT_MISSING', 'RESULT_UNREADABLE', 'INVALID_RESULT']],
+];
+const DESKTOP_CATEGORY = /^(DRIVER|CLIPBOARD|WINDOW|APP|TEXTEDIT|COPY|FIXTURE|SYSTEM|RESULT_NOT)_/;
+
+export function errorCategory(code) {
+  if (!code) return null;
+  for (const [category, codes] of ERROR_CATEGORIES) {
+    if (codes.includes(code)) return category;
   }
+  if (DESKTOP_CATEGORY.test(code)) return 'desktop';
+  return 'unknown';
 }
 
 // Verify the saved record and the current artifact independently. This is a
-// read-only check of the fixed v0.1 task, not proof of who produced the file.
+// read-only check of a recorded run, not proof of who produced the file. The
+// task definition is resolved from the report's task identity; v0.1.1 reports
+// carry none and are verified against the default task.
 export async function verifyRun(workspace) {
   const output = {
     schema_version: 1,
@@ -42,6 +50,7 @@ export async function verifyRun(workspace) {
     task_id: null,
     verification: { ok: false, code: 'NOT_RUN' },
     error_code: null,
+    error_category: null,
   };
   let handle;
   try {
@@ -66,10 +75,18 @@ export async function verifyRun(workspace) {
     catch { throw new TaskError('INVALID_REPORT'); }
     const validStatus = ['success', 'failure', 'timeout', 'cancelled', 'permission_denied'];
     const validId = typeof report?.task_id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(report.task_id);
+    let task = defaultTask;
+    if (report.task !== undefined) {
+      const validTask = report.task && typeof report.task === 'object' && !Array.isArray(report.task) &&
+        typeof report.task.id === 'string' && Number.isFinite(report.task.version);
+      const resolved = validTask ? getTask(report.task.id) : null;
+      if (!resolved || resolved.version !== report.task.version) throw new TaskError('INVALID_REPORT');
+      task = resolved;
+    }
     if (!report || typeof report !== 'object' || Array.isArray(report) || report.schema_version !== 1 ||
         !validId || !validStatus.includes(report.status) ||
         typeof report.verification?.ok !== 'boolean' || typeof report.verification?.code !== 'string' ||
-        typeof report.artifact_path !== 'string' || report.artifact_path !== path.join(root, 'result.txt')) {
+        typeof report.artifact_path !== 'string' || report.artifact_path !== path.join(root, task.artifactName)) {
       throw new TaskError('INVALID_REPORT');
     }
     output.task_id = report.task_id;
@@ -77,11 +94,12 @@ export async function verifyRun(workspace) {
     if (report.verification.ok !== true || report.verification.code !== 'MATCH' || report.error_code !== null) {
       throw new TaskError('INVALID_REPORT');
     }
-    output.verification = await verifyResult(path.join(root, 'result.txt'));
+    output.verification = await task.verifyArtifact(path.join(root, task.artifactName));
     if (!output.verification.ok) throw new TaskError(output.verification.code);
     output.status = 'success';
   } catch (error) {
     output.error_code = error instanceof TaskError ? error.code : 'UNEXPECTED_ERROR';
+    output.error_category = errorCategory(output.error_code);
   } finally {
     await handle?.close();
   }
@@ -105,10 +123,13 @@ function statusFor(error) {
 
 // driver.executeStep(name, context) operates the real application; no text is
 // returned in reports. Injecting the driver is useful for testing orchestration.
-export async function runTask({ workspace, fixture, timeoutMs, driver, signal, lockFactory = acquireDesktopLock }) {
+// The task definition supplies the artifact name, the fixture and artifact
+// content rules, and the desktop step sequence; the engine schedules them.
+export async function runTask({ workspace, task = defaultTask, fixture, timeoutMs, driver, signal, lockFactory = acquireDesktopLock }) {
   const start = Date.now();
   const report = {
     schema_version: 1,
+    task: { id: task.id, version: task.version },
     task_id: randomUUID(),
     status: 'running',
     started_at: new Date(start).toISOString(),
@@ -119,6 +140,7 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
     verification: { ok: false, code: 'NOT_RUN' },
     artifact_path: null,
     error_code: null,
+    error_category: null,
   };
   let root;
   let desktopLock;
@@ -128,7 +150,7 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
   else signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => controller.abort(new TaskError('TIMEOUT')), timeoutMs);
   timer.unref();
-  const context = { fixture, signal: controller.signal, deadline: start + timeoutMs };
+  const context = { fixture, signal: controller.signal, deadline: start + timeoutMs, expected: task.expectedContent };
   const checkAbort = () => { if (controller.signal.aborted) throw controller.signal.reason; };
   async function step(name, fn) {
     checkAbort();
@@ -149,12 +171,14 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
   try {
     root = await prepareWorkspace(workspace);
     context.workspace = root;
-    context.result = path.join(root, 'result.txt');
+    context.result = path.join(root, task.artifactName);
     report.artifact_path = context.result;
-    await step('check_fixture', async () => {
-      const check = await verifyResult(fixture);
-      if (!check.ok) throw new TaskError('INVALID_FIXTURE');
-    });
+    if (task.checkFixture) {
+      await step('check_fixture', async () => {
+        const check = await task.checkFixture(fixture);
+        if (!check.ok) throw new TaskError('INVALID_FIXTURE');
+      });
+    }
     await step('acquire_desktop', async () => {
       desktopLock = await lockFactory();
     });
@@ -162,11 +186,11 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
       const version = await driver.check(context);
       report.environment.driver_version = version || null;
     });
-    await step('open_fixture', () => driver.executeStep('open_fixture', context));
-    await step('copy_to_new_document', () => driver.executeStep('copy_to_new_document', context));
-    await step('save_result', () => driver.executeStep('save_result', context));
+    for (const name of task.steps) {
+      await step(name, () => driver.executeStep(name, context));
+    }
     await step('verify_result', async () => {
-      report.verification = await verifyResult(context.result);
+      report.verification = await task.verifyArtifact(context.result);
       if (!report.verification.ok) throw new TaskError(report.verification.code);
     });
     report.status = 'success';
@@ -174,6 +198,7 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
     const e = controller.signal.aborted ? controller.signal.reason : error;
     report.status = statusFor(e);
     report.error_code = e?.code && /^[A-Z_]+$/.test(e.code) ? e.code : 'UNEXPECTED_ERROR';
+    report.error_category = errorCategory(report.error_code);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancel);
@@ -182,6 +207,7 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
       catch (error) {
         report.status = 'failure';
         report.error_code = error?.code && /^[A-Z_]+$/.test(error.code) ? error.code : 'DESKTOP_LOCK_RELEASE_FAILED';
+        report.error_category = errorCategory(report.error_code);
       }
     }
     report.ended_at = new Date().toISOString();
@@ -192,6 +218,7 @@ export async function runTask({ workspace, fixture, timeoutMs, driver, signal, l
       } catch {
         report.status = 'failure';
         report.error_code = 'REPORT_WRITE_FAILED';
+        report.error_category = errorCategory(report.error_code);
       }
     }
   }

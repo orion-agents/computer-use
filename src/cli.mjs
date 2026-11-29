@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { fileURLToPath } from 'node:url';
 import { runTask, verifyRun } from './core.mjs';
 import { AgentDesktop } from './driver.mjs';
 import { createRunDirectory } from './run-directory.mjs';
+import { defaultTask, getTask } from './tasks/index.mjs';
 
 function usage() {
-  console.error('Usage: node src/cli.mjs --workspace EMPTY_DIRECTORY [--timeout-ms MILLISECONDS] [--driver PATH]');
-  console.error('       node src/cli.mjs --runs-dir EXISTING_DIRECTORY [--timeout-ms MILLISECONDS] [--driver PATH]');
+  console.error('Usage: node src/cli.mjs --workspace EMPTY_DIRECTORY [--task ID] [--timeout-ms MILLISECONDS] [--driver PATH]');
+  console.error('       node src/cli.mjs --runs-dir EXISTING_DIRECTORY [--task ID] [--timeout-ms MILLISECONDS] [--driver PATH]');
   console.error('       node src/cli.mjs verify --workspace DIRECTORY');
+  console.error('Tasks: textedit-copy (default)');
 }
 const args = process.argv.slice(2);
 if (args[0] === 'verify') {
@@ -20,12 +21,14 @@ if (args[0] === 'verify') {
 } else {
 const opts = {};
 for (let i = 0; i < args.length; i++) {
-  if (!['--workspace', '--runs-dir', '--timeout-ms', '--driver'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) {
+  if (!['--workspace', '--runs-dir', '--task', '--timeout-ms', '--driver'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) {
     usage(); process.exit(2);
   }
   if (opts[args[i]] !== undefined) { usage(); process.exit(2); }
   opts[args[i]] = args[++i];
 }
+const task = opts['--task'] ? getTask(opts['--task']) : defaultTask;
+if (!task) { usage(); process.exit(2); }
 const timeoutMs = Number(opts['--timeout-ms'] ?? 60000);
 if (Boolean(opts['--workspace']) === Boolean(opts['--runs-dir']) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 3600000) {
   usage(); process.exit(2);
@@ -44,7 +47,8 @@ process.once('SIGINT', cancel);
 process.once('SIGTERM', cancel);
 const report = await runTask({
   workspace,
-  fixture: fileURLToPath(new URL('../fixtures/input.txt', import.meta.url)),
+  task,
+  fixture: task.fixturePath,
   timeoutMs,
   driver: new AgentDesktop(opts['--driver']),
   signal: controller.signal,
