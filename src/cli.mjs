@@ -3,15 +3,24 @@ import { runTask, verifyRun } from './core.mjs';
 import { AgentDesktop } from './driver.mjs';
 import { createRunDirectory } from './run-directory.mjs';
 import { defaultTask, getTask } from './tasks/index.mjs';
+import { desktopInvocation, launchDesktop } from './desktop.mjs';
 
 function usage() {
-  console.error('Usage: node src/cli.mjs --workspace EMPTY_DIRECTORY [--task ID] [--input FILE] [--timeout-ms MILLISECONDS] [--driver PATH]');
+  console.error('Usage: node src/cli.mjs mcp [--driver PATH] [-- UPSTREAM_FLAGS...]');
+  console.error('       node src/cli.mjs desktop [--driver PATH] -- COMMAND [ARGS...]');
+  console.error('       node src/cli.mjs --workspace EMPTY_DIRECTORY [--task ID] [--input FILE] [--timeout-ms MILLISECONDS] [--driver PATH]');
   console.error('       node src/cli.mjs --runs-dir EXISTING_DIRECTORY [--task ID] [--input FILE] [--timeout-ms MILLISECONDS] [--driver PATH]');
   console.error('       node src/cli.mjs verify --workspace DIRECTORY');
   console.error('Tasks: textedit-copy (default), textedit-type, textedit-user-text (requires --input)');
 }
 const args = process.argv.slice(2);
-if (args[0] === 'verify') {
+if (args[0] === 'mcp' || args[0] === 'desktop') {
+  const invocation = desktopInvocation(args[0], args.slice(1));
+  if (!invocation) {
+    usage(); process.exit(2);
+  }
+  process.exitCode = await launchDesktop(invocation);
+} else if (args[0] === 'verify') {
   if (args.length !== 3 || args[1] !== '--workspace' || !args[2] || args[2].startsWith('--')) {
     usage(); process.exit(2);
   }

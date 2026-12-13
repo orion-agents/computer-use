@@ -1,33 +1,53 @@
 # Computer Use
 
-An open-source project exploring verifiable computer use for AI agents.
+General desktop tools for Agents, with a focus on verifiable task results.
 
-Computer Use aims to help an AI worker operate desktop applications and report **what actually happened**, with evidence that a manager or human can inspect. Its first milestone is a small, local macOS workflow—not a general-purpose autonomous desktop agent.
+Computer Use exposes [agent-desktop](https://github.com/vercel-labs/agent-desktop) through MCP and the CLI. Your Agent can observe an application, act on what it sees, and check the result. Computer Use coordinates access for cooperating local processes and keeps earlier verification workflows available.
 
-> **Status: v0.2.0.** Run a bounded TextEdit task with your own local text file and independently verify the saved output against the input captured at run time.
+> **Status: v0.3.0.** The general MCP and CLI entry points use the upstream tool set. The project's live validation is on macOS.
 
-## Why
+## Connect an Agent
 
-Agents can plan tasks, but a click or a successful tool call does not prove a task was completed. We want to explore how a worker can perform a bounded desktop task, check its actual result, and return a clear success or failure report. Over time, this may support the Manager/Worker workflows developed in the [Orion Agents](https://github.com/orion-agents) ecosystem.
-
-## v0.1.0: the first milestone
-
-The planned MVP targets a single local worker on macOS. It will perform one repeatable, non-sensitive task using TextEdit and a project-owned workspace, verify the resulting file, and produce a structured report. See the [v0.1.0 plan](docs/plan/v0.1.0.md) for the precise task, boundaries, and acceptance criteria.
-
-The runner executes deterministic task definitions against a shared engine. It does **not** require a model API, a trained model, or an NVIDIA GPU. It uses [agent-desktop](https://github.com/vercel-labs/agent-desktop) 1.3.1 for desktop observation and input, plus macOS `open` and AppleScript to open and save the test documents. An independent file check decides success.
-
-## Run on macOS
-
-Requirements: macOS, Node.js 20 or newer, TextEdit, and `agent-desktop` 1.3.1. Grant Accessibility to the host application launching the process when needed; macOS may also require Automation permission for TextEdit. Screen Recording is not required for this task. The first launch may show system permission dialogs.
-
-Install the pinned driver in this project's ignored local directory:
+Install Node.js 20 or newer, then run this from the repository root:
 
 ```bash
 npm install --prefix .local/driver --no-save --ignore-scripts --no-package-lock agent-desktop@1.3.1
-.local/driver/node_modules/.bin/agent-desktop permissions
+node src/cli.mjs desktop -- permissions
 ```
 
-The install uses the package's Node launcher with lifecycle scripts disabled. It is a separately licensed Apache-2.0 dependency; see [baseline research](docs/research/computer-use-baseline.md). Run the following from the repository root with a **new, empty, existing directory**:
+Grant the launching host the system permissions needed for the intended actions. On macOS, accessibility-based observation and interaction need Accessibility permission. Screenshots may require Screen Recording. Check the [upstream macOS guide](https://agent-browser.dev/desktop/macos) for details.
+
+Add a local stdio MCP server to your Agent client. Replace the two absolute paths with your installed Node executable and checkout:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/computer-use/src/cli.mjs", "mcp"]
+    }
+  }
+}
+```
+
+The client discovers the native `desktop_*` tools through MCP. Start with `desktop_snapshot`, use a reference from that snapshot with `desktop_click` or `desktop_type`, and observe again to verify the intended change. On macOS, the live example uses Calculator to compute `7 + 5` and checks that the screen reports `12`. See the [upstream command reference](https://agent-browser.dev/desktop/commands) for the action set.
+
+You can use the same driver from a shell:
+
+```bash
+node src/cli.mjs desktop -- list-apps
+node src/cli.mjs desktop -- snapshot --app Finder
+```
+
+The launcher prefers the checkout's installed driver and falls back to `agent-desktop` on PATH. Add `--driver /path/to/agent-desktop` immediately after `mcp` or `desktop` to specify another executable. Pass upstream flags after `--`, for example `mcp -- --headed` to allow physical input.
+
+An MCP connection holds the cooperative desktop lock until the server exits. Disconnect it before starting another Computer Use connection or running a separate CLI command. CLI commands hold it only while they run. A conflicting launch exits with `DESKTOP_LOCK_HELD` on stderr. The lock applies to Computer Use processes that use the same local lock directory.
+
+Only connect an Agent client you trust with desktop access. Tool responses can include private screen or clipboard data. The launcher's streams go directly to the calling client. Use the client's configuration to control which actions it can call and where it sends or stores the responses.
+
+## Earlier verification examples
+
+The following example runs an existing deterministic Mac workflow. It uses TextEdit and may require macOS Automation permission. Run from the repository root with a **new, empty, existing directory**:
 
 ```bash
 mkdir -p /tmp/computer-use-demo
@@ -79,7 +99,7 @@ Runs coordinate through `~/.computer-use/desktop.lock`. A held lock fails with `
 
 The tasks can move focus. The copy task overwrites the system clipboard. Avoid interacting with TextEdit while a task runs. OS permission grants apply to the launching app, and the runner has the permissions of your local user account. Reports retain paths, timestamps and, for user input, a content hash. The input snapshot and result are plaintext, TextEdit displays the content, and larger inputs appear in the local `osascript` process arguments during insertion. Use non-sensitive input.
 
-Run automated tests with `npm test`. Unit tests use a fake driver and do not replace real desktop verification. The tested machine and limitations are recorded in [macOS evidence](docs/evidence/v0.1.0-macos.md).
+Run automated tests with `npm test`. On an unlocked Mac with Calculator closed, run `node test/live/mcp-calculator.mjs` for the live MCP test.
 
 ## Documentation
 
@@ -93,14 +113,16 @@ Run automated tests with `npm test`. Unit tests use a fake driver and do not rep
 - [v0.1.2 verification status](docs/evidence/v0.1.2-macos.md) — dual-task live validation and limitations.
 - [v0.2.0 plan](docs/plan/v0.2.0.md) — a bounded TextEdit task using user-provided text and independently verified results.
 - [v0.2.0 macOS evidence](docs/evidence/v0.2.0-macos.md) — byte comparisons, failure checks, and tested environment.
+- [v0.3.0 plan](docs/plan/v0.3.0.md) — general desktop tools for Agents via MCP and CLI.
+- [v0.3.0 macOS evidence](docs/evidence/v0.3.0-macos.md) — upstream tool discovery, Calculator interaction and regression checks.
 
 ## 中文简介
 
-Computer Use 是一个探索 **AI Worker 可靠操作电脑并提供可验证结果** 的开源项目。v0.2.0 可接收用户提供的本地文本，由 TextEdit 写入新文件，再用运行时保存的输入快照逐字节复核结果。
+Computer Use 通过 MCP 和 CLI 开放 `agent-desktop` 的通用桌面能力。Agent 可以观察应用、选择操作并复查界面。项目保留早期可验证的 TextEdit 工作流作为示例。
 
 ## Contributing
 
-Issues and pull requests are welcome. During the planning phase, useful contributions include concrete use cases, corrections, and comparisons with existing desktop automation tools. Please discuss substantial design changes in an issue before implementing them. Do not include secrets, private screenshots, or personal files in examples or reports.
+Issues and pull requests are welcome. Useful contributions include reproducible desktop scenarios, corrections, and verification improvements. Please discuss substantial design changes in an issue before implementing them. Use synthetic inputs in examples and reports.
 
 ## License
 
