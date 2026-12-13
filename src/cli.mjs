@@ -5,10 +5,10 @@ import { createRunDirectory } from './run-directory.mjs';
 import { defaultTask, getTask } from './tasks/index.mjs';
 
 function usage() {
-  console.error('Usage: node src/cli.mjs --workspace EMPTY_DIRECTORY [--task ID] [--timeout-ms MILLISECONDS] [--driver PATH]');
-  console.error('       node src/cli.mjs --runs-dir EXISTING_DIRECTORY [--task ID] [--timeout-ms MILLISECONDS] [--driver PATH]');
+  console.error('Usage: node src/cli.mjs --workspace EMPTY_DIRECTORY [--task ID] [--input FILE] [--timeout-ms MILLISECONDS] [--driver PATH]');
+  console.error('       node src/cli.mjs --runs-dir EXISTING_DIRECTORY [--task ID] [--input FILE] [--timeout-ms MILLISECONDS] [--driver PATH]');
   console.error('       node src/cli.mjs verify --workspace DIRECTORY');
-  console.error('Tasks: textedit-copy (default)');
+  console.error('Tasks: textedit-copy (default), textedit-type, textedit-user-text (requires --input)');
 }
 const args = process.argv.slice(2);
 if (args[0] === 'verify') {
@@ -21,14 +21,14 @@ if (args[0] === 'verify') {
 } else {
 const opts = {};
 for (let i = 0; i < args.length; i++) {
-  if (!['--workspace', '--runs-dir', '--task', '--timeout-ms', '--driver'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) {
+  if (!['--workspace', '--runs-dir', '--task', '--input', '--timeout-ms', '--driver'].includes(args[i]) || !args[i + 1] || args[i + 1].startsWith('--')) {
     usage(); process.exit(2);
   }
   if (opts[args[i]] !== undefined) { usage(); process.exit(2); }
   opts[args[i]] = args[++i];
 }
 const task = opts['--task'] ? getTask(opts['--task']) : defaultTask;
-if (!task) { usage(); process.exit(2); }
+if (!task || Boolean(task.prepareInput) !== Boolean(opts['--input'])) { usage(); process.exit(2); }
 const timeoutMs = Number(opts['--timeout-ms'] ?? 60000);
 if (Boolean(opts['--workspace']) === Boolean(opts['--runs-dir']) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 3600000) {
   usage(); process.exit(2);
@@ -49,6 +49,7 @@ const report = await runTask({
   workspace,
   task,
   fixture: task.fixturePath,
+  input: opts['--input'],
   timeoutMs,
   driver: new AgentDesktop(opts['--driver']),
   signal: controller.signal,

@@ -1,10 +1,8 @@
 import texteditCopy from './textedit-copy.mjs';
 import texteditType from './textedit-type.mjs';
+import texteditUserText from './textedit-user-text.mjs';
 
-const registry = new Map([
-  [texteditCopy.id, texteditCopy],
-  [texteditType.id, texteditType],
-]);
+const registry = new Map([texteditCopy, texteditType, texteditUserText].map(task => [task.id, task]));
 
 export const defaultTask = texteditCopy;
 

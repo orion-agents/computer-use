@@ -1,9 +1,45 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { TaskError } from './core.mjs';
+import { promisify } from 'node:util';
+import { TaskError } from './task-error.mjs';
+
+const runCommand = promisify(execFile);
+const TYPE_STDIN_MAX_BYTES = 10_000;
+
+async function requireDesktopSession(signal) {
+  try {
+    const { stdout } = await runCommand('/usr/sbin/ioreg', ['-n', 'Root', '-d1'], { signal, maxBuffer: 1024 * 1024 });
+    if (/"IOConsoleLocked"\s*=\s*Yes/.test(stdout) || !/"kCGSSessionOnConsoleKey"\s*=\s*Yes/.test(stdout)) {
+      throw new TaskError('DESKTOP_SESSION_UNAVAILABLE');
+    }
+  } catch {
+    if (signal.aborted) throw signal.reason;
+    throw new TaskError('DESKTOP_SESSION_UNAVAILABLE');
+  }
+}
+
+const guardTextDocument = `on run argv
+set targetPath to item 1 of argv
+set actionName to item 2 of argv
+if application id "com.apple.TextEdit" is not running then error "TextEdit is not running"
+tell application id "com.apple.TextEdit"
+  if (count of documents) is not 1 then error "unexpected document count"
+  set targetDoc to front document
+  if path of targetDoc is not targetPath then error "unexpected target document"
+  if actionName is "check-empty" or actionName is "insert-text" then
+    if (text of targetDoc as text) is not "" then error "target document is not empty"
+    if actionName is "insert-text" then
+      set text of targetDoc to item 3 of argv
+    end if
+  else
+    save targetDoc
+    if path of targetDoc is not targetPath then error "unexpected saved path"
+  end if
+end tell
+end run`;
 
 // A child process is isolated in a process group so cancellation also stops the
 // upstream Node launcher and its native child. Raw GUI output is never logged.
@@ -52,6 +88,7 @@ export class AgentDesktop {
 
   async check(context) {
     if (process.platform !== 'darwin') throw new TaskError('UNSUPPORTED_PLATFORM');
+    if (context.checkDesktopSession) await requireDesktopSession(context.signal);
     const version = await this.call(['version'], context);
     if (version?.version !== '1.3.1') throw new TaskError('UNSUPPORTED_DRIVER_VERSION');
     const permissions = await this.call(['permissions'], context);
@@ -217,12 +254,16 @@ end run`;
       const data = await this.call(['list-apps', '--app', 'TextEdit'], context);
       if (!Array.isArray(data?.apps) || data.complete === false) throw new TaskError('APP_INVENTORY_INVALID');
       if (data.apps.length) throw new TaskError('TEXTEDIT_ALREADY_RUNNING');
-      await this.system('/usr/bin/open', ['-n', '-a', 'TextEdit', '--args', '-ApplePersistenceIgnoreState', 'YES'], context);
       // Reserve the empty output file exclusively before opening it in the
       // app; untitled documents can auto-save to iCloud immediately.
-      const reserved = await open(context.result, 'wx', 0o600);
-      await reserved.close();
+      try {
+        const reserved = await open(context.result, 'wx', 0o600);
+        await reserved.close();
+      } catch {
+        throw new TaskError('OUTPUT_RESERVATION_FAILED');
+      }
       context.boundResult = true;
+      await this.system('/usr/bin/open', ['-n', '-a', 'TextEdit', '--args', '-ApplePersistenceIgnoreState', 'YES'], context);
       await this.system('/usr/bin/open', ['-a', 'TextEdit', context.result], context);
       context.targetWindow = await waitWindow(w => w.accessible && w.title === path.basename(context.result));
       const current = (await windows()).filter(w => w.accessible);
@@ -234,6 +275,30 @@ end run`;
       const field = findField(snap.tree);
       if (!field) throw new TaskError('TEXT_FIELD_NOT_FOUND');
       context.targetField = field.ref_id;
+      return;
+    }
+    if (name === 'type_user_text' || name === 'save_user_text') {
+      if (!context.boundResult || !context.targetField) throw new TaskError('RESULT_NOT_BOUND');
+      const current = (await windows()).filter(w => w.accessible);
+      const target = context.targetWindow;
+      if (current.length !== 1 || current[0].id !== target.id || current[0].pid !== target.pid) {
+        throw new TaskError('UNEXPECTED_TEXTEDIT_WINDOWS');
+      }
+      const info = await lstat(context.result).catch(() => null);
+      if (!info?.isFile()) throw new TaskError('INVALID_RESULT');
+      const scriptArgs = ['-', context.result];
+      if (name === 'save_user_text') {
+        await this.system('/usr/bin/osascript', [...scriptArgs, 'save'], context, guardTextDocument);
+        return;
+      }
+      // The native driver rejects inputs beyond its limit. Pass that text to
+      // TextEdit scripting as a data argument.
+      if (Buffer.byteLength(context.expected) > TYPE_STDIN_MAX_BYTES) {
+        await this.system('/usr/bin/osascript', [...scriptArgs, 'insert-text', context.expected], context, guardTextDocument);
+        return;
+      }
+      await this.system('/usr/bin/osascript', [...scriptArgs, 'check-empty'], context, guardTextDocument);
+      if (context.expected.length > 0) await this.call(['type', '--stdin', context.targetField], context, context.expected);
       return;
     }
     if (name === 'type_content') {
