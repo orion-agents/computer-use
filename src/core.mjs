@@ -5,14 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { acquireDesktopLock } from './desktop-lock.mjs';
 import { defaultTask, getTask } from './tasks/index.mjs';
+import { TaskError } from './task-error.mjs';
 
-export class TaskError extends Error {
-  constructor(code, message = code) {
-    super(message);
-    this.name = 'TaskError';
-    this.code = code;
-  }
-}
+export { TaskError };
 
 // Compatibility helper bound to the default task's artifact rule. The engine
 // and verifyRun take a task definition and call its checkFixture/verifyArtifact
@@ -34,6 +29,10 @@ export function errorCategory(code) {
   for (const [category, codes] of ERROR_CATEGORIES) {
     if (codes.includes(code)) return category;
   }
+  if (/^(INPUT_SNAPSHOT_|INVALID_INPUT_SNAPSHOT$|RESULT_TOO_LARGE$)/.test(code) &&
+      code !== 'INPUT_SNAPSHOT_WRITE_FAILED') return 'verification';
+  if (/^(INPUT_|INVALID_INPUT$|OUTPUT_RESERVATION_FAILED$)/.test(code)) return 'invocation';
+  if (code === 'DESKTOP_SESSION_UNAVAILABLE') return 'environment';
   if (DESKTOP_CATEGORY.test(code)) return 'desktop';
   return 'unknown';
 }
@@ -56,9 +55,10 @@ export async function verifyRun(workspace) {
   try {
     let root;
     try {
-      const info = await lstat(workspace);
+      const workspacePath = path.resolve(workspace);
+      const info = await lstat(workspacePath);
       if (!info.isDirectory() || info.isSymbolicLink()) throw new Error();
-      root = await realpath(workspace);
+      root = await realpath(workspacePath);
     } catch {
       throw new TaskError('INVALID_WORKSPACE');
     }
@@ -83,7 +83,8 @@ export async function verifyRun(workspace) {
       if (!resolved || resolved.version !== report.task.version) throw new TaskError('INVALID_REPORT');
       task = resolved;
     }
-    if (!report || typeof report !== 'object' || Array.isArray(report) || report.schema_version !== 1 ||
+    if (!report || typeof report !== 'object' || Array.isArray(report) ||
+        report.schema_version !== (task.reportSchemaVersion ?? 1) ||
         !validId || !validStatus.includes(report.status) ||
         typeof report.verification?.ok !== 'boolean' || typeof report.verification?.code !== 'string' ||
         typeof report.artifact_path !== 'string' || report.artifact_path !== path.join(root, task.artifactName)) {
@@ -94,7 +95,7 @@ export async function verifyRun(workspace) {
     if (report.verification.ok !== true || report.verification.code !== 'MATCH' || report.error_code !== null) {
       throw new TaskError('INVALID_REPORT');
     }
-    output.verification = await task.verifyArtifact(path.join(root, task.artifactName));
+    output.verification = await task.verifyArtifact(path.join(root, task.artifactName), report.input_snapshot);
     if (!output.verification.ok) throw new TaskError(output.verification.code);
     output.status = 'success';
   } catch (error) {
@@ -107,9 +108,10 @@ export async function verifyRun(workspace) {
 }
 
 async function prepareWorkspace(workspace) {
-  const info = await lstat(workspace);
+  const workspacePath = path.resolve(workspace);
+  const info = await lstat(workspacePath);
   if (!info.isDirectory() || info.isSymbolicLink()) throw new TaskError('INVALID_WORKSPACE');
-  const resolved = await realpath(workspace);
+  const resolved = await realpath(workspacePath);
   if ((await readdir(resolved)).length !== 0) throw new TaskError('WORKSPACE_NOT_EMPTY');
   return resolved;
 }
@@ -125,10 +127,10 @@ function statusFor(error) {
 // returned in reports. Injecting the driver is useful for testing orchestration.
 // The task definition supplies the artifact name, the fixture and artifact
 // content rules, and the desktop step sequence; the engine schedules them.
-export async function runTask({ workspace, task = defaultTask, fixture, timeoutMs, driver, signal, lockFactory = acquireDesktopLock }) {
+export async function runTask({ workspace, task = defaultTask, fixture, input, timeoutMs, driver, signal, lockFactory = acquireDesktopLock }) {
   const start = Date.now();
   const report = {
-    schema_version: 1,
+    schema_version: task.reportSchemaVersion ?? 1,
     task: { id: task.id, version: task.version },
     task_id: randomUUID(),
     status: 'running',
@@ -173,6 +175,14 @@ export async function runTask({ workspace, task = defaultTask, fixture, timeoutM
     context.workspace = root;
     context.result = path.join(root, task.artifactName);
     report.artifact_path = context.result;
+    if (task.prepareInput) {
+      await step('snapshot_input', async () => {
+        const { text, snapshot } = await task.prepareInput(root, input);
+        context.expected = text;
+        context.checkDesktopSession = true;
+        report.input_snapshot = snapshot;
+      });
+    }
     if (task.checkFixture) {
       await step('check_fixture', async () => {
         const check = await task.checkFixture(fixture);
@@ -190,7 +200,7 @@ export async function runTask({ workspace, task = defaultTask, fixture, timeoutM
       await step(name, () => driver.executeStep(name, context));
     }
     await step('verify_result', async () => {
-      report.verification = await task.verifyArtifact(context.result);
+      report.verification = await task.verifyArtifact(context.result, report.input_snapshot);
       if (!report.verification.ok) throw new TaskError(report.verification.code);
     });
     report.status = 'success';
